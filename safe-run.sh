@@ -16,7 +16,9 @@ red() { printf '\033[1;31m[safe-run] %s\033[0m\n' "$*" >&2; }
 yel() { printf '\033[1;33m[safe-run] %s\033[0m\n' "$*" >&2; }
 hsh() { if command -v shasum >/dev/null 2>&1; then shasum | cut -d' ' -f1; else sha1sum | cut -d' ' -f1; fi; }
 
-clean_path() { printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$SR/bin" | paste -sd: -; }
+# Drop every safe-run folder from PATH (not just this one), so a second install with a
+# different HOME (tests, sudo) can't make safe-run call itself in an endless loop.
+clean_path() { printf '%s' "$PATH" | tr ':' '\n' | grep -vE '/\.safe-run/bin/?$' | paste -sd: -; }
 real_bin() { PATH="$(clean_path)" command -v "$1"; }
 node_bin() { PATH="$(clean_path)" command -v node; }
 
