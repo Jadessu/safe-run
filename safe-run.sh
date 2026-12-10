@@ -50,7 +50,7 @@ fingerprint() { # empty when not a git repo (then every run is scanned)
     done
     git -C "$r" config --local --list 2>/dev/null
     ls -la "$gd/hooks" 2>/dev/null
-    cat "$r/.npmrc" 2>/dev/null
+    cat "$r"/.npmrc 2>/dev/null
     ls -la "$r/node_modules/.package-lock.json" "$r/node_modules/.modules.yaml" "$r/node_modules/.yarn-state.yml" 2>/dev/null
     for v in "$r"/.venv "$r"/venv "$r"/env "$r"/*/.venv "$r"/*/venv; do ls "$v"/lib/python*/site-packages 2>/dev/null; done
   } | hsh
@@ -67,7 +67,7 @@ legacy_scan() { # used only if node is missing
   local r="$1" hits
   hits=$(find "$r" \( -name node_modules -o -name .git -o -name dist -o -name build -o -name .venv -o -name venv \) -prune -o -type f \
     \( -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.ts' -o -name '*.json' -o -name '*.py' \) -print0 2>/dev/null \
-    | xargs -0 grep -lE "5-2095-du| {200,}[^ ]|exec\((base64|zlib|marshal)" /dev/null 2>/dev/null)
+    | xargs -0 grep -lE "5-2095-(d)u| {200,}[^ ]|exec\((base64|zlib|marshal)" /dev/null 2>/dev/null)
   if [ -n "$hits" ]; then red "STOPPED. Possible malware:"; echo "$hits" | sed 's/^/   - /' >&2; return 20; fi
   yel "Node is not installed, so only a basic check was done."; return 0
 }

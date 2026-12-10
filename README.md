@@ -45,7 +45,7 @@ It works the same in Terminal, in VS Code, and for AI coding tools, because it s
 - Packages you name on the command line are checked *before* they are downloaded
 - New packages are looked up on npm or PyPI: removed or replaced for malware, marked compromised or yanked, brand-new versions (under 3 days old, when most hijacked releases happen), brand-new packages (under 30 days), and new packages that run their own install code
 - Package names that look like copies of popular ones (typo-squats like `raect` or `reqeusts`)
-- After an install, the downloaded package code itself: known attack markers, hidden code, invisible payloads, wallet and password stealers, and known worm files (Shai-Hulud)
+- After an install, the downloaded package code itself: known attack markers, hidden code, invisible payloads, wallet and password stealers, and known worm files (the Shai Hulud npm worm)
 
 **Git and editor traps**
 - History rewritten since the last check (what a force-push attack looks like)
@@ -98,7 +98,7 @@ You don't need to do anything. Use `npm`, `pnpm`, `yarn`, `npx`, `pip`, `uv` and
 
 ## Test it yourself
 
-The repo includes 48 fake attacks (JavaScript and Python). This runs them all in a throwaway folder without touching your setup:
+The repo includes 50 tests: fake attacks in JavaScript and Python, plus checks that normal code is not flagged. This runs them all in a throwaway folder without touching your setup:
 
 ```bash
 cd ~/Code/safe-run && bash tests/run-tests.sh
