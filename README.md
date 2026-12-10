@@ -98,14 +98,6 @@ You don't need to do anything. Use `npm`, `pnpm`, `yarn`, `npx`, `pip`, `uv` and
 
 It keeps working when you switch Node versions (`nvm use`) or turn on a Python virtual environment (`source .venv/bin/activate`): safe-run stays in front and still uses the Node or Python you picked. Without internet it waits at most about 8 seconds, says it couldn't reach the database, and still checks the project's own files. A failing command keeps its exit code, so CI still sees failures.
 
-## Test it yourself
-
-The repo includes 68 tests: fake attacks in JavaScript and Python, checks that normal code is not flagged, and real-world situations (safe-run installed twice, a project's own git settings trying to start a program, two terminals at once, no internet, folder names with spaces, projects without git, a Python virtual environment switched on, installing and removing). This runs them all in a throwaway folder without touching your setup:
-
-```bash
-cd ~/Code/safe-run && bash tests/run-tests.sh
-```
-
 ## Remove
 
 ```bash
