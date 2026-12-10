@@ -96,9 +96,11 @@ You don't need to do anything. Use `npm`, `pnpm`, `yarn`, `npx`, `pip`, `uv` and
 | `SAFE_RUN_SKIP=1 npm run dev` | Skips the check once (only after you reviewed it yourself) |
 | `SAFE_RUN_OFFLINE=1 npm run dev` | Skips the online package lookups (for planes and bad Wi-Fi) |
 
+It keeps working when you switch Node versions (`nvm use`) or turn on a Python virtual environment (`source .venv/bin/activate`): safe-run stays in front and still uses the Node or Python you picked. Without internet it waits at most about 8 seconds, says it couldn't reach the database, and still checks the project's own files. A failing command keeps its exit code, so CI still sees failures.
+
 ## Test it yourself
 
-The repo includes 50 tests: fake attacks in JavaScript and Python, plus checks that normal code is not flagged. This runs them all in a throwaway folder without touching your setup:
+The repo includes 68 tests: fake attacks in JavaScript and Python, checks that normal code is not flagged, and real-world situations (safe-run installed twice, a project's own git settings trying to start a program, two terminals at once, no internet, folder names with spaces, projects without git, a Python virtual environment switched on, installing and removing). This runs them all in a throwaway folder without touching your setup:
 
 ```bash
 cd ~/Code/safe-run && bash tests/run-tests.sh
@@ -138,4 +140,7 @@ Every line should say `"verified": true`. If any says `false`, don't update, and
 No scanner catches everything. A brand-new attack written to avoid all of these patterns could still get through, so keep reviewing code you didn't write.
 
 - For Python, the check runs on `pip`, `uv`, `poetry`, `uvx` and `pipx`. Running a file directly with `python app.py`, or installing with `python -m pip`, skips it. Use `uv run` or run `safe-run check` after pulling new code.
+- It protects commands typed in a terminal that loads your shell settings (Terminal, iTerm, the VS Code terminal, and AI coding tools that use your shell). If you switch Node or Python and run npm in the same line (`nvm use 18 && npm i`), that one line isn't checked; it is from the next line on.
+- Your home folder itself is never treated as one big project. Running `npm install foo` directly in your home folder checks `foo` by name but doesn't scan the whole home folder.
+- If a project's own git settings start programs (filters, `core.fsmonitor`), safe-run never runs them; it reports them and scans that project fully every time.
 - It checks the code of packages after they are installed into a project. One-off tools run with `npx` or `uvx` are checked by name against the malware database, but their code is not scanned.

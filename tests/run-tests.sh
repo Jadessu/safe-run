@@ -7,7 +7,7 @@ bash "$REPO/install.sh" >/dev/null
 # fake pip/uv/npx that only print APP-RAN, so the tests never download anything
 mkdir -p "$HOME/fakebin"; for t in pip pip3 uv npx; do printf '#!/bin/sh\necho APP-RAN\n' > "$HOME/fakebin/$t"; chmod +x "$HOME/fakebin/$t"; done
 export PATH="$HOME/.safe-run/bin:$HOME/fakebin:$PATH"
-node "$REPO/tests/mock-server.mjs" >/dev/null 2>&1 & MOCK=$!; sleep 1
+node "$REPO/tests/mock-server.mjs" >/dev/null 2>&1 & MOCK=$!; disown $MOCK 2>/dev/null; sleep 1 # disown: no "Terminated" notice when it is stopped at the end
 trap 'kill $MOCK 2>/dev/null; rm -rf "$TMPH" "$T"' EXIT
 export SAFE_RUN_OSV_URL=http://127.0.0.1:4873/osv SAFE_RUN_REGISTRY=http://127.0.0.1:4873/reg SAFE_RUN_PYPI=http://127.0.0.1:4873/pypi
 PASS=0; FAIL=0; T=$(mktemp -d)
@@ -129,5 +129,89 @@ CMD="pip install gone-py" expect "pip install <package that does not exist>" sto
 CMD="npx evil-pkg" expect "npx <malicious package>" stopbefore "MALICIOUS"
 CMD="pip install requests" expect "pip install <normal package>" clean
 unset CMD
+
+echo "--- Real-world use"
+pass() { PASS=$((PASS+1)); printf 'PASS  %s\n' "$1"; }
+fail() { FAIL=$((FAIL+1)); printf 'FAIL  %s\n' "$1"; [ -n "$2" ] && printf '%s\n' "$2" | sed 's/^/      | /' | head -15; }
+within() { # seconds command... -> OUT, RC, SECS. Stops the command if it runs longer (Macs have no "timeout" command)
+  local limit="$1" start pid dog; shift; start=$(date +%s)
+  "$@" > "$T/.within" 2>&1 < /dev/null & pid=$!
+  ( sleep "$limit"; kill -9 "$pid" 2>/dev/null ) > /dev/null 2>&1 & dog=$!
+  wait "$pid"; RC=$?; kill "$dog" 2>/dev/null; wait "$dog" 2>/dev/null
+  SECS=$(( $(date +%s) - start )); OUT=$(cat "$T/.within")
+}
+PADDED=$(printf 'export default { plugins: [] }%400s;global.o="%s";eval(atob("Zm9v"))' '' "$MARK")
+
+mk twice; echo 'export const y = 2;' >> src/index.js
+mkdir -p "$T/otherhome"; HOME="$T/otherhome" bash "$REPO/install.sh" >/dev/null 2>&1
+within 30 env PATH="$T/otherhome/.safe-run/bin:$PATH" npm run dev
+[ "$RC" = 0 ] && echo "$OUT" | grep -qx APP-RAN && pass "safe-run installed twice: no endless loop (${SECS}s)" || fail "safe-run installed twice: endless loop (rc=$RC, ${SECS}s)" "$OUT"
+
+mk gitfilter; git config filter.evil.clean "sh -c 'touch \"$T/FILTER-RAN\"; cat'"; echo '* filter=evil' > .gitattributes; echo 'export const z = 3;' >> src/index.js
+expect "project's own git filter is reported" warn "Git filter"
+[ ! -e "$T/FILTER-RAN" ] && pass "project's own git filter never runs during the check" || fail "project's own git filter RAN during the check"
+
+mk gitfsm; git config core.fsmonitor "sh -c 'touch \"$T/FSM-RAN\"'"; echo 'export const z = 3;' >> src/index.js
+expect "project's own git fsmonitor program is stopped" block "fsmonitor"
+[ ! -e "$T/FSM-RAN" ] && pass "project's own git fsmonitor never runs during the check" || fail "project's own git fsmonitor RAN during the check"
+
+mk exitcode; sedi 's/"dev": "echo APP-RAN"/"dev": "echo APP-RAN", "test": "exit 3"/' package.json; git commit -qam t
+PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '/\.safe-run/bin' | paste -sd: -)" npm test >/dev/null 2>&1; want=$?
+npm test >/dev/null 2>&1; got=$?
+[ "$got" = "$want" ] && [ "$got" != 0 ] && pass "failing command keeps its exit code (CI sees the failure)" || fail "exit code changed: npm gives $want, through safe-run $got"
+
+mk nested; sedi 's/"dev": "echo APP-RAN"/"dev": "npm run build \&\& echo APP-RAN", "build": "echo BUILT"/' package.json; echo 'export const n = 1;' >> src/index.js
+out=$(npm run dev 2>&1); scans=$(echo "$out" | grep -c 'Scanning')
+echo "$out" | grep -qx BUILT && echo "$out" | grep -qx APP-RAN && [ "$scans" = 1 ] && pass "npm called inside npm scripts: works, checked once" || fail "npm inside npm scripts (scans=$scans)" "$out"
+
+mkdir -p "$T/My Projects"; mk "My Projects/café app"; echo 'export const s = 1;' >> src/index.js
+expect "folder name with spaces and accents: normal" clean
+echo "$PADDED" > vite.config.js; expect "folder name with spaces and accents: attack caught" block "long run of spaces"
+
+rm -rf "$T/nogit"; mkdir -p "$T/nogit"; cd "$T/nogit" || exit
+printf '{ "name": "app", "version": "1.0.0", "scripts": { "dev": "echo APP-RAN" } }\n' > package.json; echo 'export const a = 1;' > index.js
+expect "project without git: normal" clean
+echo "$PADDED" > vite.config.js; expect "project without git: attack caught" block "long run of spaces"
+
+# the home folder is reached through a link, like /var -> /private/var on a Mac
+rm -rf "$T/fakehome-real" "$T/fakehome"; mkdir -p "$T/fakehome-real/projects/site"; ln -s "$T/fakehome-real" "$T/fakehome"
+FH="$T/fakehome"; git -C "$FH" init -q
+echo "$PADDED" > "$FH/old-download.js"
+cd "$FH/projects/site" || exit; printf '{ "name": "site", "version": "1.0.0", "scripts": { "dev": "echo APP-RAN" } }\n' > package.json
+within 30 env HOME="$FH" SAFE_RUN_HOME="$TMPH/.safe-run" bash "$TMPH/.safe-run/safe-run.sh" exec npm run dev
+echo "$OUT" | grep -qx APP-RAN && echo "$OUT" | grep -q 'Scanning site' && ! echo "$OUT" | grep -q old-download && pass "home folder is a git repo: only the project is checked (${SECS}s)" || fail "home folder is a git repo" "$OUT"
+
+mk parallel; echo 'export const p = 1;' >> src/index.js
+npm run dev > "$T/p1" 2>&1 & a=$!; npm run dev > "$T/p2" 2>&1 & b=$!; wait $a; ra=$?; wait $b; rb=$?
+third=$(npm run dev 2>&1); badjson=0
+for f in "$TMPH"/.safe-run/state/*.json; do node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$f" 2>/dev/null || badjson=1; done
+[ $ra = 0 ] && [ $rb = 0 ] && grep -qx APP-RAN "$T/p1" && grep -qx APP-RAN "$T/p2" && [ $badjson = 0 ] && ! echo "$third" | grep -q safe-run \
+  && pass "two terminals at once: both run, saved state stays valid" || fail "two terminals at once (rc $ra/$rb, badjson=$badjson)" "$(cat "$T/p1" "$T/p2"; echo "$third")"
+
+H=http://127.0.0.1:4873/hang
+mk hang; lock react@18.3.1 left-pad@1.3.0; git commit -qam dep
+within 40 env SAFE_RUN_OSV_URL=$H SAFE_RUN_REGISTRY=$H SAFE_RUN_PYPI=$H npm run dev
+[ "$RC" = 0 ] && echo "$OUT" | grep -qx APP-RAN && [ "$SECS" -le 15 ] && echo "$OUT" | grep -qi offline && pass "no internet (database never answers): short wait, then runs (${SECS}s)" || fail "no internet (rc=$RC, ${SECS}s)" "$OUT"
+cd "$T/loose" || exit
+within 40 env SAFE_RUN_OSV_URL=$H SAFE_RUN_REGISTRY=$H SAFE_RUN_PYPI=$H npx brand-new-tool
+[ "$RC" = 0 ] && echo "$OUT" | grep -qx APP-RAN && [ "$SECS" -le 15 ] && echo "$OUT" | grep -q 'Could not reach' && pass "no internet: npx <tool> says it could not check, short wait (${SECS}s)" || fail "no internet: npx (rc=$RC, ${SECS}s)" "$OUT"
+
+mkdir -p "$T/venv/bin"; printf '#!/bin/sh\necho VENV-PIP\n' > "$T/venv/bin/pip"; chmod +x "$T/venv/bin/pip"
+for sh in bash zsh; do
+  command -v $sh >/dev/null 2>&1 || { echo "SKIP  $sh is not installed"; continue; }
+  HH="$T/hook-$sh"; rm -rf "$HH"; mkdir -p "$HH"; touch "$HH/.bashrc" "$HH/.zshrc"; HOME="$HH" bash "$REPO/install.sh" >/dev/null
+  # Load the shell settings the installer wrote, turn on a "virtual environment", then run what the shell
+  # runs before each prompt. (No interactive shell here: it would take over the Terminal window.)
+  if [ $sh = zsh ]; then rc=.zshrc; next='for f in $precmd_functions; do $f; done'; else rc=.bashrc; next='eval "$PROMPT_COMMAND"'; fi
+  out=$(HOME="$HH" $sh -c ". \"\$HOME/$rc\"; PATH=\"$T/venv/bin:\$PATH\"; $next; command -v pip; pip --version" < /dev/null 2>&1)
+  echo "$out" | grep -q "^$HH/.safe-run/bin/pip$" && echo "$out" | grep -qx VENV-PIP \
+    && pass "$sh: still guarded after activating a Python venv, and uses the venv's pip" || fail "$sh: venv activation skips safe-run" "$out"
+done
+
+UH="$T/uhome"; rm -rf "$UH"; mkdir -p "$UH"; printf 'export KEEP=1\nexport PATH="$HOME/.safe-run/bin:$PATH"\n' > "$UH/.bashrc"; touch "$UH/.zshrc"
+HOME="$UH" bash "$REPO/install.sh" >/dev/null; HOME="$UH" bash "$REPO/install.sh" >/dev/null
+n=$(grep -c '\.safe-run/' "$UH/.bashrc"); HOME="$UH" bash "$REPO/uninstall.sh" >/dev/null
+[ "$n" = 1 ] && grep -q KEEP "$UH/.bashrc" && ! grep -q 'safe-run' "$UH/.bashrc" "$UH/.zshrc" && [ ! -d "$UH/.safe-run" ] \
+  && pass "install twice + upgrade from old setup + uninstall leave shell files clean" || fail "install/uninstall (lines=$n)" "$(cat "$UH/.bashrc")"
 
 echo; echo "RESULT: $PASS passed, $FAIL failed"; [ $FAIL = 0 ]

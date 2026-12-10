@@ -22,12 +22,13 @@ clean_path() { printf '%s' "$PATH" | tr ':' '\n' | grep -vE '/\.safe-run/bin/?$'
 real_bin() { PATH="$(clean_path)" command -v "$1"; }
 node_bin() { PATH="$(clean_path)" command -v node; }
 
-project_root() {
-  local top d
-  top=$(git rev-parse --show-toplevel 2>/dev/null)
-  if [ -n "$top" ]; then echo "$top"; return 0; fi
-  d="$PWD"
-  while [ -n "$d" ] && [ "$d" != "/" ]; do
+project_root() { # never your home folder itself: a dotfiles repo or a stray ~/package.json there
+  local top d home                      # would otherwise make every folder under it "one big project"
+  home=$(cd "$HOME" 2>/dev/null && pwd -P) || home="$HOME"   # real paths: on a Mac /var is really /private/var
+  top=$(git -c core.fsmonitor=false rev-parse --show-toplevel 2>/dev/null)
+  if [ -n "$top" ] && [ "$top" != "$home" ] && [ "$top" != / ]; then echo "$top"; return 0; fi
+  d=$(pwd -P)
+  while [ -n "$d" ] && [ "$d" != "/" ] && [ "$d" != "$home" ]; do
     for f in package.json pyproject.toml requirements.txt setup.py Pipfile; do
       [ -f "$d/$f" ] && { echo "$d"; return 0; }
     done
@@ -36,21 +37,33 @@ project_root() {
   return 1
 }
 
+# A project's own .git/config can tell git to start programs (core.fsmonitor, filters, diff
+# programs). safe-run never lets those run: fsmonitor is switched off for every git command it
+# uses, submodules are left alone, and if the project sets filters or diff programs it skips the
+# git commands that would start them (the project is then scanned on every run instead).
+G() { local r="$1"; shift; git -c core.fsmonitor=false -c core.untrackedCache=false -C "$r" "$@"; }
+risky_git() {
+  G "$1" config --local --includes --get-regexp '^(filter\..*\.(clean|smudge|process)|diff\..*\.(textconv|command))$' 2>/dev/null \
+    | grep -vqE '^filter\.lfs\.(clean git-lfs clean -- %f|smudge git-lfs smudge -- %f|process git-lfs filter-process)$'
+}
+
 state_file() { echo "$STATE/$(printf '%s' "$1" | hsh | cut -c1-20).json"; }
 
 fingerprint() { # empty when not a git repo (then every run is scanned)
   local r="$1" gd
-  gd=$(git -C "$r" rev-parse --absolute-git-dir 2>/dev/null) || return 0
+  gd=$(G "$r" rev-parse --absolute-git-dir 2>/dev/null) || return 0
   [ -n "$gd" ] || return 0
+  [ "$(G "$r" rev-parse --show-toplevel 2>/dev/null)" = "$r" ] || return 0 # project inside a bigger repo (e.g. a home-folder repo)
+  risky_git "$r" && return 0
   {
-    git -C "$r" rev-parse HEAD 2>/dev/null
-    git -C "$r" status --porcelain=v1 -uall 2>/dev/null
-    git -C "$r" diff HEAD --no-ext-diff 2>/dev/null
-    git -C "$r" ls-files -o --exclude-standard 2>/dev/null | while IFS= read -r f; do
+    G "$r" rev-parse HEAD 2>/dev/null
+    G "$r" status --porcelain=v1 -uall --ignore-submodules=all 2>/dev/null
+    G "$r" diff HEAD --no-ext-diff --no-textconv --ignore-submodules=all 2>/dev/null
+    G "$r" ls-files -o --exclude-standard 2>/dev/null | while IFS= read -r f; do
       case "$f" in *.js|*.mjs|*.cjs|*.jsx|*.ts|*.mts|*.cts|*.tsx|*.json|*.vue|*.svelte|*.yaml|*.yml|*.lock|*.sh|*.py|*.pth|*.toml|*.txt|*.cfg|.npmrc)
         cat "$r/$f" 2>/dev/null;; esac
     done
-    git -C "$r" config --local --list 2>/dev/null
+    G "$r" config --local --list 2>/dev/null
     ls -la "$gd/hooks" 2>/dev/null
     cat "$r"/.npmrc 2>/dev/null
     ls -la "$r/node_modules/.package-lock.json" "$r/node_modules/.modules.yaml" "$r/node_modules/.yarn-state.yml" 2>/dev/null
@@ -260,7 +273,8 @@ case "$cmd" in
     ;;
   status)
     if [ "$(command -v npm 2>/dev/null)" = "$SR/bin/npm" ]; then say "Active. npm, npx, pnpm, yarn, bun, pip, uv, poetry, uvx and pipx are checked before they run."
-    else case ":$PATH:" in *":$SR/bin:"*) yel "Installed, but another tool (nvm, fnm, volta...) comes before it. Run the installer again to move it to the end of your shell setup.";;
+    elif [ ! -f "$SR/shell.sh" ]; then yel "This is an older setup. Run ./install.sh again from the safe-run folder, then open a new Terminal window."
+    else case ":$PATH:" in *":$SR/bin:"*) yel "Installed, but another tool comes before it in this window. Press Enter once (it fixes itself at the next prompt), or open a new Terminal window.";;
       *) yel "Installed but not active in this window. Open a new Terminal window.";; esac; fi
     ;;
   *) say "Usage: safe-run check | approve | status";;

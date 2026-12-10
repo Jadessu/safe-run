@@ -3,6 +3,7 @@ import http from 'node:http';
 const now = new Date().toISOString(); const old = '2020-01-01T00:00:00.000Z';
 const BAD = new Set(['evil-pkg', 'evil-py']);
 http.createServer((req, res) => {
+  if (req.url.startsWith('/hang')) return; // never answers: a dead or captive Wi-Fi
   let body = ''; req.on('data', (d) => (body += d)); req.on('end', () => {
     res.setHeader('content-type', 'application/json');
     if (req.url.startsWith('/osv')) {

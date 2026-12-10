@@ -95,7 +95,14 @@ const LIFECYCLE = ['preinstall', 'install', 'postinstall', 'prepare', 'preprepar
 
 // ---------------------------------------------------------------- helpers
 const sha = (s) => crypto.createHash('sha1').update(s).digest('hex');
-const git = (root, args) => { try { return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 256 * 1024 * 1024 }); } catch { return ''; } };
+// A project's own git settings must never start a program while we check it: fsmonitor is
+// switched off for every git command here, and worktree diffs are skipped when the project
+// sets filters or diff programs (see riskyGit).
+const GIT_SAFE = ['-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false'];
+const git = (root, args) => { try { return execFileSync('git', [...GIT_SAFE, '-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 256 * 1024 * 1024 }); } catch { return ''; } };
+const LFS_OK = /^filter\.lfs\.(clean git-lfs clean -- %f|smudge git-lfs smudge -- %f|process git-lfs filter-process)$/;
+const riskyGit = (root) => git(root, ['config', '--local', '--includes', '--get-regexp', '^(filter\\..*\\.(clean|smudge|process)|diff\\..*\\.(textconv|command))$'])
+  .split('\n').filter(Boolean).some((l) => !LFS_OK.test(l));
 const readJSON = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
 const rel = (root, f) => path.relative(root, f) || path.basename(f);
 const visible = (s) => s.replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u2069\u3164\uFFA0\uFEFF]|[\u{E0000}-\u{E01EF}]|[\uFE00-\uFE0F]/gu,
@@ -114,13 +121,21 @@ function lev(a, b) {
   }
   return m[a.length][b.length];
 }
-async function fetchJSON(url, opts = {}, ms = 10000) {
-  if (typeof fetch !== 'function') return legacyFetchJSON(url, opts, ms);
+// After the first lookup that times out or can't connect, all later lookups in this run are
+// skipped, so a bad or captive Wi-Fi costs one short wait instead of several long ones.
+let netDown = false;
+async function fetchJSON(url, opts = {}, ms = 6000) {
+  if (netDown) return { status: 0, body: null };
+  const r = typeof fetch === 'function' ? await modernFetchJSON(url, opts, ms) : await legacyFetchJSON(url, opts, ms);
+  if (r.status === 0) netDown = true;
+  return r;
+}
+async function modernFetchJSON(url, opts, ms) {
   const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), ms);
   try { const r = await fetch(url, { ...opts, signal: ctl.signal }); return { status: r.status, body: r.ok ? await r.json() : null }; }
   catch { return { status: 0, body: null }; } finally { clearTimeout(t); }
 }
-async function legacyFetchJSON(url, opts = {}, ms = 10000) { // for Node 16 and older
+async function legacyFetchJSON(url, opts = {}, ms = 6000) { // for Node 16 and older
   const mod = await import(url.startsWith('https:') ? 'node:https' : 'node:http');
   return new Promise((resolve) => {
     const req = mod.request(url, { method: opts.method || 'GET', headers: opts.headers || {}, timeout: ms }, (res) => {
@@ -383,7 +398,7 @@ async function osvCheck(pkgs) {
   for (let i = 0; i < todo.length; i += 1000) {
     const chunk = todo.slice(i, i + 1000);
     const r = await fetchJSON((process.env.SAFE_RUN_OSV_URL || 'https://api.osv.dev/v1/querybatch'), { method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ queries: chunk.map((p) => ({ package: { name: p.name, ecosystem: p.eco === 'pypi' ? 'PyPI' : 'npm' }, version: p.version })) }) }, 20000);
+      body: JSON.stringify({ queries: chunk.map((p) => ({ package: { name: p.name, ecosystem: p.eco === 'pypi' ? 'PyPI' : 'npm' }, version: p.version })) }) }, 8000);
     if (!r.body || !Array.isArray(r.body.results)) { ok = false; break; }
     r.body.results.forEach((res, j) => {
       const ids = (res.vulns || []).map((v) => v.id);
@@ -409,7 +424,7 @@ async function registryCheck(addedAll) {
   const list = added.slice(0, 80); const now = Date.now(); let failed = 0;
   const byName = new Map(); for (const p of list) { if (!byName.has(p.name)) byName.set(p.name, []); byName.get(p.name).push(p); }
   await pool([...byName.keys()], 6, async (name) => {
-    const r = await fetchJSON(`${process.env.SAFE_RUN_REGISTRY || 'https://registry.npmjs.org'}/${name.replace('/', '%2F')}`, {}, 12000);
+    const r = await fetchJSON(`${process.env.SAFE_RUN_REGISTRY || 'https://registry.npmjs.org'}/${name.replace('/', '%2F')}`, {}, 6000);
     if (r.status === 404) { for (const p of byName.get(name)) add('block', 'Package no longer exists on npm (often removed for malware)', '', 0, `${p.name}@${p.version}`); return; }
     if (!r.body) { failed++; return; }
     for (const p of byName.get(name)) {
@@ -434,7 +449,7 @@ async function pypiCheck(added) {
   const now = Date.now(); let failed = 0;
   const byName = new Map(); for (const p of added.slice(0, 80)) { if (!byName.has(p.name)) byName.set(p.name, []); byName.get(p.name).push(p); }
   await pool([...byName.keys()], 6, async (name) => {
-    const r = await fetchJSON(`${process.env.SAFE_RUN_PYPI || 'https://pypi.org/pypi'}/${encodeURIComponent(name)}/json`, {}, 12000);
+    const r = await fetchJSON(`${process.env.SAFE_RUN_PYPI || 'https://pypi.org/pypi'}/${encodeURIComponent(name)}/json`, {}, 6000);
     if (r.status === 404) { for (const p of byName.get(name)) add('block', 'Python package no longer exists on PyPI (often removed for malware)', '', 0, `${p.name}==${p.version}`); return; }
     if (!r.body) { failed++; return; }
     const rel_ = r.body.releases || {};
@@ -474,10 +489,10 @@ function typosquatCheck(added, directNames) {
 // ---------------------------------------------------------------- git checks
 function gitChecks(root, state) {
   if (!git(root, ['rev-parse', '--git-dir']).trim()) return;
-  const cfg = git(root, ['config', '--local', '--list']);
+  const cfg = git(root, ['config', '--local', '--includes', '--list']);
   const fsm = cfg.match(/^core\.fsmonitor=(.+)$/m);
   if (fsm && !/^(true|false)$/.test(fsm[1].trim())) add('block', 'Git is set to run a program every time git runs (core.fsmonitor)', '.git/config', 0, fsm[0]);
-  for (const m of cfg.matchAll(/^filter\.[^.]+\.(clean|smudge|process)=(.+)$/gm)) if (!/git-lfs|git-crypt/.test(m[2])) add('warn', 'Git filter runs a program on checkout', '.git/config', 0, m[0]);
+  for (const m of cfg.matchAll(/^filter\.[^.]+\.(clean|smudge|process)=(.+)$/gm)) if (!LFS_OK.test(m[0].replace('=', ' '))) add('warn', 'Git filter runs a program on checkout', '.git/config', 0, m[0]);
   const hooksPath = (cfg.match(/^core\.hookspath=(.+)$/mi) || [])[1];
   const hooksDir = hooksPath ? path.resolve(root, hooksPath.trim()) : path.join(git(root, ['rev-parse', '--git-dir']).trim().replace(/^(?!\/)/, root + '/'), 'hooks');
   try {
@@ -491,7 +506,7 @@ function gitChecks(root, state) {
   const head = git(root, ['rev-parse', 'HEAD']).trim();
   const old = state.head;
   if (old && head && old !== head && git(root, ['cat-file', '-t', old]).trim() === 'commit') {
-    try { execFileSync('git', ['-C', root, 'merge-base', '--is-ancestor', old, head], { stdio: 'ignore' }); }
+    try { execFileSync('git', [...GIT_SAFE, '-C', root, 'merge-base', '--is-ancestor', old, head], { stdio: 'ignore' }); }
     catch { add('warn', 'Git history was rewritten since the last check (what a force-push attack looks like)', '', 0, `was ${old.slice(0, 7)}, now ${head.slice(0, 7)}. See: git log ${old.slice(0, 7)}..HEAD`); }
     const newAuthors = new Set(git(root, ['log', '--format=%ae', `${old}..${head}`]).split('\n').filter(Boolean));
     const known = new Set(git(root, ['log', '-n', '5000', '--format=%ae', old]).split('\n').filter(Boolean));
@@ -502,7 +517,8 @@ function gitChecks(root, state) {
 // lines added since the last approved commit (and uncommitted), checked for risky code
 function diffCheck(root, state) {
   if (!state.head || !git(root, ['cat-file', '-t', state.head]).trim()) return;
-  const diff = git(root, ['diff', '--unified=0', '--no-color', '--no-ext-diff', state.head, '--', '.', ':(exclude)**/node_modules/**', ':(exclude)**/dist/**',
+  const target = riskyGit(root) ? ['HEAD'] : []; // with risky filters, compare commits only (never the working files)
+  const diff = git(root, ['diff', '--unified=0', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', state.head, ...target, '--', '.', ':(exclude)**/node_modules/**', ':(exclude)**/dist/**',
     ':(exclude)**/*.lock', ':(exclude)**/package-lock.json', ':(exclude)**/pnpm-lock.yaml', ':(exclude)**/.venv/**', ':(exclude)**/venv/**', ':(exclude)**/*.min.js', ':(exclude)**/*.map']);
   let file = null, ln = 0, shown = 0;
   const risky = [[P.codeExec, 'runs decoded or generated code'], [P.procSpawn, 'starts other programs'], [P.netRaw, 'opens raw network connections'],
@@ -528,7 +544,7 @@ function clamCheck(root, state) {
   if (!state.head) return;
   let clam = ''; try { clam = execFileSync('sh', ['-c', 'command -v clamdscan || command -v clamscan'], { encoding: 'utf8' }).trim(); } catch {}
   if (!clam) return;
-  const changed = new Set([...git(root, ['diff', '--name-only', state.head]).split('\n'), ...git(root, ['ls-files', '-o', '--exclude-standard']).split('\n')].filter(Boolean));
+  const changed = new Set([...git(root, ['diff', '--name-only', '--no-ext-diff', '--ignore-submodules=all', state.head, ...(riskyGit(root) ? ['HEAD'] : [])]).split('\n'), ...git(root, ['ls-files', '-o', '--exclude-standard']).split('\n')].filter(Boolean));
   const targets = [...changed].map((f) => path.join(root, f)).filter((f) => { try { return fs.statSync(f).isFile() && !TEXT_EXT.has(path.extname(f).toLowerCase()); } catch { return false; } }).slice(0, 200);
   if (!targets.length) return;
   try { execFileSync(clam, ['--no-summary', '-i', ...targets], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 180000 }); }
@@ -730,7 +746,7 @@ async function pkgcheck(eco, specs) {
     let version = p.want;
     if (!version) {
       const url = p.eco === 'npm' ? `${process.env.SAFE_RUN_REGISTRY || 'https://registry.npmjs.org'}/${p.name.replace('/', '%2F')}` : `${process.env.SAFE_RUN_PYPI || 'https://pypi.org/pypi'}/${encodeURIComponent(p.name)}/json`;
-      const r = await fetchJSON(url, {}, 10000);
+      const r = await fetchJSON(url, {}, 6000);
       if (r.status === 404) { add('block', `"${p.name}" does not exist on ${p.eco === 'npm' ? 'npm' : 'PyPI'} (removed for malware, or a typo)`, '', 0, p.name); return; }
       if (!r.body) return;
       version = p.eco === 'npm' ? (r.body['dist-tags'] || {}).latest : (r.body.info || {}).version;
@@ -743,6 +759,7 @@ async function pkgcheck(eco, specs) {
   await registryCheck(vals);
   const block = findings.filter((f) => f.level === 'block'); const warn = findings.filter((f) => f.level === 'warn');
   const fmt = (f) => `   - ${f.kind}${f.detail ? `\n       ${f.detail}` : ''}`;
+  if (netDown) out(c('33', `[safe-run] Could not reach the package databases (offline?), so ${list.map((p) => p.name).join(', ')} could not be looked up before downloading.`));
   if (block.length) {
     out(c('1;31', `[safe-run] STOPPED before downloading ${list.map((p) => p.name).join(', ')}:`)); block.forEach((f) => out(c('31', fmt(f))));
     out(c('1;31', '[safe-run] Nothing was downloaded. If you are sure, run it again with SAFE_RUN_SKIP=1 in front.'));
